@@ -249,10 +249,15 @@ def main():
     log('params {:,} total, {:,} non-embedding'.format(total_params, nonembed))
     if looped:
         c = raw.config
-        log('cortex: prelude {} + core {} (looped, mean {} loops, max {} in training, backprop through last {}) '
-            '+ coda {} | d {} | cube {} | test loops {} | topo weight {}'.format(
-                c.n_prelude, c.n_core, c.mean_loops, c.max_train_loops, c.backprop_loops, c.n_coda,
-                c.d_model, c.cube_shape, c.test_loops, c.topo_weight))
+        if c.capacities is not None:
+            log('v5 routing: capacities per loop {} (mean {:.3f} loops per token in training), '
+                'router aux {} | inference: continue while router > {}'.format(
+                    c.capacities, sum(c.capacities), c.router_aux_weight, c.router_threshold))
+        sched = ('routed (above)' if c.capacities is not None else
+                 'mean {} loops, max {} in training, backprop through last {}'.format(
+                     c.mean_loops, c.max_train_loops, c.backprop_loops))
+        log('cortex: prelude {} + core {} (looped, {}) + coda {} | d {} | cube {} | test loops {} | topo weight {}'.format(
+            c.n_prelude, c.n_core, sched, c.n_coda, c.d_model, c.cube_shape, c.test_loops, c.topo_weight))
         log('expected training FLOPs/token {:.3g} (a same-size standard model: ~{:.3g})'.format(
             raw.expected_flops_per_token(seq_len),
             3 * ((c.n_prelude + c.n_core + c.n_coda) * raw._layer_flops(seq_len) + 2 * c.d_model * c.vocab_size)))
@@ -295,6 +300,8 @@ def main():
                     out = raw(t[:, :-1], think_cycles=max_cycles, halt=False)
                 else:
                     out = raw(t[:, :-1])
+                if out.get('mean_loops_by_exit') is not None:     # v5 routed: loops actually used
+                    health['mean_loops'] = out['mean_loops_by_exit']
                 for k, ex in enumerate(out['exit_logits']):
                     sums[k] += F.cross_entropy(ex.float().reshape(-1, ex.size(-1)),
                                                t[:, 1:].reshape(-1), ignore_index=0).item()
@@ -432,6 +439,9 @@ def main():
                 elif looped:
                     msg += ' at {} loops (by loops: '.format(raw.config.test_loops) + ' '.join(
                         '{}:{:.3f}'.format(r, v) for r, v in zip(eval_loops, per)) + ')'
+                    if health.get('mean_loops'):
+                        msg += ' | loops used per token (by cap): ' + ' '.join(
+                            '{}:{:.2f}'.format(r, v) for r, v in zip(eval_loops, health['mean_loops']))
                     if health.get('state_sim') is not None:
                         msg += ' | state sim {:.2f}'.format(health['state_sim'])
                         if health['state_sim'] > 0.9:

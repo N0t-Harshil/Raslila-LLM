@@ -74,6 +74,21 @@ CUDA_VISIBLE_DEVICES=0 python run.py adaptive --run raslila_150m --run raslila_1
 Read "Head to head at the same size" and "Equal training compute" in `runs/scaling_report.md`;
 the decision rules are in docs/09 (Result 2).
 
+### 4d. v5: learned per-token depth (2026-11-26)
+
+Same training compute as raslila_150m_lean; only where the loops go changes. ~6-9 h + benchmarks.
+
+```bash
+cd ~/work/shared/Raslila-LLM && git pull && source ~/raslila-fast/bin/activate
+CUDA_VISIBLE_DEVICES=0,1,3 python run.py gpucheck --variant raslila_150m_mor      # 2 min: routing + DDP + compile
+CUDA_VISIBLE_DEVICES=0,1,3 python run.py study --tiers 150m --variant raslila_150m_mor
+CUDA_VISIBLE_DEVICES=0 python run.py adaptive --run raslila_150m_mor
+cat runs/scaling_report.md
+```
+
+In the training log, each VAL line shows "loops used per token (by cap)": with the cap at 5,
+that number is the real inference cost. Decision rules: docs/09 ("Next run: v5").
+
 ### 4a. Raslila v4 at 150m (current, 2026-11-09): the 3D cortex that thinks in loops
 Design and the papers behind it: docs/10_Research_and_v4_Design.md. Model: src/raslila/cortex.py.
 160M baseline vs 162M Raslila v4 (same parameters; v4 spends ~2.2x compute per token by looping).

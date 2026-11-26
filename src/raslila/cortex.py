@@ -68,6 +68,14 @@ class CortexConfig:
     rope_theta: float = 10000.0
     activation_checkpoint: bool = False
     arch: str = 'cortex'
+    # ---- v5: learned per-token depth (Mixture-of-Recursions, expert choice) ----
+    # capacities[r] = fraction of tokens that run loop r+1, e.g. [1, 1, .5, .25]:
+    # every token runs 2 loops, the router picks the half that most needs a 3rd,
+    # a quarter of all tokens get a 4th. None = v4 (random loop count, all tokens).
+    capacities: Optional[List[float]] = None
+    router_aux_weight: float = 0.01               # BCE: router score > 0.5 <=> selected (causal inference)
+    router_threshold: float = 0.5                 # inference: continue while sigmoid(score) > this
+    routed_free_loops: int = 1                    # leading loops run without gradients
 
     def __post_init__(self):
         if self.d_model % self.n_heads:
@@ -76,6 +84,14 @@ class CortexConfig:
             raise ValueError('cube_shape {} does not multiply to d_model {}'.format(self.cube_shape, self.d_model))
         if min(self.n_core, self.backprop_loops, self.test_loops) < 1:
             raise ValueError('n_core, backprop_loops and test_loops must be >= 1')
+        if self.capacities is not None:
+            c = [float(x) for x in self.capacities]
+            if not c or c[0] != 1.0 or any(not 0 < x <= 1 for x in c) or any(b > a for a, b in zip(c, c[1:])):
+                raise ValueError('capacities must start at 1.0, lie in (0, 1] and never increase: {}'.format(c))
+            n_dense = sum(1 for x in c if x == 1.0)
+            if not 0 <= self.routed_free_loops < len(c) or self.routed_free_loops >= n_dense + 1:
+                raise ValueError('routed_free_loops must be < the number of dense (capacity 1) loops + 1')
+            self.capacities = c
 
     def to_dict(self):
         return asdict(self)
@@ -114,6 +130,42 @@ class SandwichBlock(nn.Module):
         a, b = self.w12(self.n3(x)).chunk(2, dim=-1)
         return self.n4(x + self.w3(F.silu(a) * b))
 
+    # ---- v5 routed paths: tokens that stopped keep their LAST keys/values ----------
+    def _qkv(self, x, cos, sin):
+        B, T, _ = x.shape
+        q, k, v = self.qkv(self.n1(x)).view(B, T, 3, self.h, self.hd).unbind(2)
+        q = apply_rope(self.q_norm(q).transpose(1, 2), cos, sin)
+        k = apply_rope(self.k_norm(k).transpose(1, 2), cos, sin)
+        return q, k, v.transpose(1, 2)
+
+    def _finish(self, x, y):
+        B, T, D = x.shape
+        x = self.n2(x + self.o(y.transpose(1, 2).reshape(B, T, D)))
+        a, b = self.w12(self.n3(x)).chunk(2, dim=-1)
+        return self.n4(x + self.w3(F.silu(a) * b))
+
+    def forward_masked(self, x, cos, sin, kc, vc, active):
+        """All tokens computed; tokens with active=False use cached keys/values
+        (kc/vc None = every token active). Returns output and this layer's keys/values."""
+        q, k, v = self._qkv(x, cos, sin)
+        if kc is not None:
+            m = active[:, None, :, None]
+            k = torch.where(m, k, kc.to(k.dtype))
+            v = torch.where(m, v, vc.to(v.dtype))
+        y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        return self._finish(x, y), k, v
+
+    def forward_subset(self, x, cos, sin, kc, vc, idx, mask):
+        """Only the selected tokens x [B, k, D] (positions idx [B, k], ascending) are
+        computed. They attend to every earlier position: fresh keys/values for selected
+        tokens, cached ones for tokens that stopped. Returns output and updated caches."""
+        q, k, v = self._qkv(x, cos, sin)
+        ix = idx[:, None, :, None].expand(-1, self.h, -1, self.hd)
+        kc = kc.to(k.dtype).scatter(2, ix, k)
+        vc = vc.to(v.dtype).scatter(2, ix, v)
+        y = F.scaled_dot_product_attention(q, kc, vc, attn_mask=mask)
+        return self._finish(x, y), kc, vc
+
 
 def sample_loops(rng, mean, cap):
     """Log-normal Poisson (Huginn eq. 1-2): mostly near the mean, heavy tail."""
@@ -148,6 +200,12 @@ class RaslilaCortex(nn.Module):
         self.adapter = nn.Linear(2 * d, d, bias=False)
         init_linear_(self.adapter.weight, 2 * d)
         self.norm = RMSNorm(d)
+        self.router = None
+        if cfg.capacities is not None:
+            # v5: one score per token per loop: "does this token need another loop?"
+            self.router = nn.Linear(d, 1, bias=True)
+            nn.init.normal_(self.router.weight, std=0.02 / math.sqrt(d))
+            nn.init.constant_(self.router.bias, 1.0)          # start: lean towards continuing
         self._train_loop_rng = random.Random(0)
         self._compiled = False
 
@@ -173,10 +231,103 @@ class RaslilaCortex(nn.Module):
         torch._dynamo.config.cache_size_limit = max(64, torch._dynamo.config.cache_size_limit)
         for blk in list(self.prelude) + list(self.core) + list(self.coda):
             blk.forward = torch.compile(blk.forward)
+        if self.router is not None:
+            for blk in self.core:
+                blk.forward_masked = torch.compile(blk.forward_masked)
+                blk.forward_subset = torch.compile(blk.forward_subset)
         self._compiled = True
 
     def sample_train_loops(self, rng):
+        if self.config.capacities is not None:
+            return len(self.config.capacities)
         return sample_loops(rng, self.config.mean_loops, self.config.max_train_loops)
+
+    # ---- v5 routed thinking -------------------------------------------------------
+    def _router_logit(self, s):
+        return self.router(s).squeeze(-1).float()
+
+    def _routed_train(self, e, cos, sin):
+        """Training: expert-choice top-k per sequence (static shapes, exact compute).
+        Loop r runs only the capacities[r] fraction of tokens the router ranks highest
+        among those still thinking; the rest keep their state and their keys/values."""
+        cfg = self.config
+        B, T, D = e.shape
+        s = torch.randn(e.shape, device=e.device).to(e.dtype) * cfg.init_state_std
+        kcs = vcs = None
+        active = torch.ones(B, T, dtype=torch.bool, device=e.device)
+        aux, n_aux = e.new_zeros((), dtype=torch.float32), 0
+        pos = torch.arange(T, device=e.device)
+        for r, c in enumerate(cfg.capacities):
+            free = r < cfg.routed_free_loops
+            if r == cfg.routed_free_loops and r > 0:
+                s = s.detach()
+                kcs = [k.detach() for k in kcs]
+                vcs = [v.detach() for v in vcs]
+                torch.clear_autocast_cache()       # see the v4 path: no-grad weight casts
+            with torch.no_grad() if free else torch.enable_grad():
+                if c >= 1.0:
+                    x = self.adapter(torch.cat([s, e], dim=-1))
+                    nk, nv = [], []
+                    for blk in self.core:
+                        x, k, v = blk.forward_masked(x, cos, sin, None, None, None)
+                        nk.append(k)
+                        nv.append(v)
+                    s, kcs, vcs = x, nk, nv
+                    continue
+                logit = self._router_logit(s)
+                k = max(1, int(round(c * T)))
+                score = logit.masked_fill(~active, float('-inf'))
+                idx = score.topk(k, dim=-1).indices.sort(dim=-1).values          # [B, k] positions
+                sel = torch.zeros_like(active).scatter(1, idx, True)
+                if active.any():
+                    aux = aux + F.binary_cross_entropy_with_logits(logit[active], sel[active].float())
+                    n_aux += 1
+                active = sel
+                g = torch.sigmoid(logit.gather(1, idx)).unsqueeze(-1)           # [B, k, 1]
+                gi = idx.unsqueeze(-1).expand(-1, -1, D)
+                s_a, e_a = s.gather(1, gi), e.gather(1, gi)
+                x = self.adapter(torch.cat([s_a, e_a], dim=-1))
+                cg, sg = cos[idx].unsqueeze(1), sin[idx].unsqueeze(1)             # [B, 1, k, hd]
+                mask = (pos[None, None, None, :] <= idx[:, None, :, None])          # [B, 1, k, T]
+                for li, blk in enumerate(self.core):
+                    x, kcs[li], vcs[li] = blk.forward_subset(x, cg, sg, kcs[li], vcs[li], idx, mask)
+                # forward value = the loop output; the router gets the gradient of
+                # "how much did this update help" (straight-through gate, MoR-style)
+                upd = s_a + (x - s_a) * (g / g.detach()).to(x.dtype)
+                s = s.scatter(1, gi, upd.to(s.dtype))
+        return s, (aux / max(1, n_aux))
+
+    @torch.no_grad()
+    def _routed_eval(self, e, cos, sin, loops, exits_set):
+        """Inference: causal. A token keeps thinking while its router score is above
+        the threshold (its own state only: no peeking at later tokens), up to `loops`."""
+        cfg = self.config
+        B, T, D = e.shape
+        gen = torch.Generator(device='cpu').manual_seed(1234)
+        s = torch.randn(e.shape, generator=gen).to(e.device, e.dtype) * cfg.init_state_std
+        n_dense = sum(1 for c in cfg.capacities if c >= 1.0)
+        kcs = vcs = None
+        active = torch.ones(B, T, dtype=torch.bool, device=e.device)
+        used = torch.zeros(B, T, dtype=torch.float32, device=e.device)
+        exits, labels, mean_used = [], [], []
+        for r in range(1, loops + 1):
+            if r > n_dense:
+                active = active & (torch.sigmoid(self._router_logit(s)) > cfg.router_threshold)
+            x = self.adapter(torch.cat([s, e], dim=-1))
+            nk, nv = [], []
+            for li, blk in enumerate(self.core):
+                x, k, v = blk.forward_masked(x, cos, sin, None if kcs is None else kcs[li],
+                                             None if vcs is None else vcs[li], active)
+                nk.append(k)
+                nv.append(v)
+            kcs, vcs = nk, nv
+            s = torch.where(active.unsqueeze(-1), x, s)
+            used += active.float()
+            if r in exits_set:
+                exits.append(self._readout(s, cos, sin))
+                labels.append(r)
+                mean_used.append(float(used.mean()))
+        return s, exits, labels, mean_used, used
 
     # ---- forward -------------------------------------------------------------------
     def forward(self, idx, loops=None, exit_at=None, think_cycles=None, halt=None, return_state=False):
@@ -196,6 +347,8 @@ class RaslilaCortex(nn.Module):
         loops = int(loops)
 
         e = self._run(self.prelude, self.tok_emb(idx), cos, sin)
+        if self.router is not None:
+            return self._routed_forward(e, cos, sin, loops, exit_at, return_state)
         gen = torch.Generator(device='cpu').manual_seed(1234) if not self.training else None
         s = (torch.randn(e.shape, generator=gen) if gen is not None
              else torch.randn(e.shape, device=e.device)).to(e.device, e.dtype) * cfg.init_state_std
@@ -248,6 +401,26 @@ class RaslilaCortex(nn.Module):
                'sweeps': loops, 'cycles_used': loops}
         if self.training and cfg.topo_weight > 0 and cfg.cube_shape:
             out['aux_loss'] = cfg.topo_weight * self.topo_loss(s)
+        if return_state:
+            out['state'] = s
+        return out
+
+    def _routed_forward(self, e, cos, sin, loops, exit_at, return_state):
+        cfg = self.config
+        if self.training and torch.is_grad_enabled() and not exit_at:
+            s, aux = self._routed_train(e, cos, sin)
+            n = len(cfg.capacities)
+            out = {'logits': self._readout(s, cos, sin), 'sweeps': n, 'cycles_used': n,
+                   'aux_loss': cfg.router_aux_weight * aux, 'mean_loops': float(sum(cfg.capacities))}
+            out['exit_logits'], out['exit_loops'] = [out['logits']], [n]
+            if cfg.topo_weight > 0 and cfg.cube_shape:
+                out['aux_loss'] = out['aux_loss'] + cfg.topo_weight * self.topo_loss(s)
+        else:
+            exits_set = sorted(set(int(x) for x in exit_at)) if exit_at else [int(loops)]
+            s, exits, labels, mean_used, used = self._routed_eval(e, cos, sin, exits_set[-1], set(exits_set))
+            out = {'logits': exits[-1], 'exit_logits': exits, 'exit_loops': labels,
+                   'sweeps': exits_set[-1], 'cycles_used': exits_set[-1],
+                   'mean_loops': mean_used[-1], 'mean_loops_by_exit': mean_used, 'loops_used': used}
         if return_state:
             out['state'] = s
         return out
@@ -334,17 +507,25 @@ class RaslilaCortex(nn.Module):
         through every loop, backward (2x forward) only through the last
         backprop_loops loops plus prelude/coda. Chinchilla-style accounting."""
         c = self.config
-        loops = int(sweeps if sweeps is not None else c.test_loops)
         L = self._layer_flops(seq_len)
         adapter = 2 * 2 * c.d_model * c.d_model
         loop_f = c.n_core * L + adapter
         head = 2 * c.d_model * c.vocab_size
         ends = (c.n_prelude + c.n_coda) * L + head
+        if c.capacities is not None:
+            # v5: loop r costs capacities[r] of a full loop (only selected tokens run);
+            # gradients through every loop after routed_free_loops
+            fwd = ends + sum(c.capacities) * (loop_f + 2 * c.d_model)
+            bwd = 2 * (ends + sum(c.capacities[c.routed_free_loops:]) * (loop_f + 2 * c.d_model))
+            return fwd + bwd
+        loops = int(sweeps if sweeps is not None else c.test_loops)
         fwd = ends + loops * loop_f
         bwd = 2 * (ends + min(loops, c.backprop_loops) * loop_f)
         return fwd + bwd
 
     def expected_flops_per_token(self, seq_len, n=4000):
+        if self.config.capacities is not None:
+            return self.flops_per_token(seq_len)
         rng = random.Random(7)
         return sum(self.flops_per_token(seq_len, self.sample_train_loops(rng)) for _ in range(n)) / n
 

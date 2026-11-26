@@ -278,6 +278,25 @@ Verdicts under the rules above:
   ARC-e/SciQ/HellaSwag within noise; the 350M baseline is ahead on all three bits-per-byte sets.
   var_chain swings 11-25% between runs of the same size: treat it as noise.
 
+## Next run: v5, learned per-token depth (2026-11-26)
+
+Adaptive-thinking measurement (docs/11 section 7): same quality as 8 loops at 3.1-3.6 loops,
+but 98% of tokens stop at 3 or 4 loops -- a uniformly-looped model thinks equally long about
+easy and hard tokens. v5 trains a router to choose which tokens get loops 3, 4, 5
+(Mixture-of-Recursions, expert choice; `capacities: [1, 1, .5, .25, .125]`).
+
+`raslila_150m_mor` has the SAME training compute as `raslila_150m_lean` (1.755e9 vs 1.74e9
+FLOPs/token, 1.61x baseline), so the only change is where the loops go. Headline val loss is
+measured with causal routing (each token continues while its own router score > 0.5), with the
+average loops used per token logged next to it.
+
+**Decision rules (fixed before the run).** lean = 2.5663; standard model at this compute = 2.5421.
+- mor <= 2.5421: **works at equal compute**; v5 becomes the main line for the 350M tier.
+- mor <= 2.5563 (lean - 0.01): routing helps; v5 for the 350M tier.
+- within +-0.01 of lean: neutral on quality; pick v5 only if it uses fewer inference loops than
+  lean's measured 3.09 at equal quality, else lean.
+- mor > 2.5763 (lean + 0.01): drop routing; the 350M tier uses the lean schedule.
+
 ## Decision rules (fixed before seeing the results)
 
 1. **Speed gate (day 1).** `run.py speed`: if Raslila v2 runs at less than

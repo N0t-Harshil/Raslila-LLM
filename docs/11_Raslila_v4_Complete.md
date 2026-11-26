@@ -289,6 +289,29 @@ on a different held-out sample than the training report: compare rows, not with 
 
 ---
 
+## 7b. v5: learned per-token depth (built 2026-11-26, training pending)
+
+Section 7 showed stopping rules applied to a v4 model save little beyond "run 4 loops", because
+the model was never trained to finish easy tokens early. v5 trains that (Mixture-of-Recursions,
+expert-choice routing), in `RaslilaCortex._routed_train` / `_routed_eval`:
+
+- **Capacities** per loop, e.g. `[1, 1, 0.5, 0.25, 0.125]`: all tokens run loops 1-2; a router
+  (one linear score per token, from its own state) picks the top 50% for loop 3, 25% for loop 4,
+  12.5% for loop 5. Hard tokens think up to 5 loops; mean 2.875.
+- **Only selected tokens are computed** (gathered); they attend to every earlier token, using
+  the last keys/values of tokens that stopped. This is where the compute saving comes from.
+  Tested: identical output to computing all tokens and masking (max difference 0.0).
+- **Router learning:** a straight-through gate passes the LM-loss gradient of each loop's update
+  to the router ("did this extra loop help this token?"), plus a small BCE loss (weight 0.01)
+  that makes "score > 0.5" agree with "was selected".
+- **Inference is causal:** top-k over a sequence would peek at later tokens, so at inference a
+  token keeps looping while its own score > 0.5 (tested: changing a later token never changes
+  earlier predictions). Val loss and benchmarks use this mode; loops used per token are logged.
+- **Training compute** (FLOPs/token): loop r costs capacities[r] of a full loop; gradients through
+  all loops after the first. `[1, 1, .5, .25, .125]` = 1.755e9, the same as the lean schedule.
+
+Run: `raslila_150m_mor` (configs/scaling/variants), decision rules in docs/09.
+
 ## 8. Variants and configs
 
 | config | params | layout | loops (mean / backprop / test) | topo | tokens |
@@ -339,6 +362,6 @@ python run.py bench --run raslila_150m --loops 1,2,4,8,16
 1. Done (adaptive measured, section 7): set test_loops to 4 by default.
 2. Third size: Raslila v4 vs baseline at ~350M, same-size and equal-compute,
    to test whether the advantage grows with scale.
-3. Adaptive training (learned per-token exit, MoR-style) to cut training compute.
+3. Adaptive training (learned per-token exit, MoR-style): built as v5 (section 7b); run `raslila_150m_mor`.
 4. Make the topo loss the default (it costs only 0.017 loss).
 5. Second seed at 150m to put error bars on the -0.047.

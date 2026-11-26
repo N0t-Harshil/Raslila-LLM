@@ -209,10 +209,17 @@ def cmd_gpucheck(a):
         extra.append('--compile')
     if a.no_ckpt:
         extra.append('--no-ckpt')
-    for fam in FAMILIES:
-        banner('GPU check: {} {} on {} GPU(s){}, 12 steps of random tokens'.format(
-            fam, a.tier, gpus, ' + compile' if a.compile else ''))
-        rc = run(train_cmd('configs/scaling/{}_{}.yaml'.format(fam, a.tier), gpus,
+    jobs = [(fam, 'configs/scaling/{}_{}.yaml'.format(fam, a.tier)) for fam in FAMILIES]
+    if a.variant:      # check one variant config instead, e.g. raslila_150m_mor
+        v = a.variant
+        path = v if v.endswith('.yaml') else 'configs/scaling/variants/{}.yaml'.format(v)
+        if not os.path.exists(os.path.join(ROOT, path)):
+            sys.exit('no such variant config: ' + path)
+        jobs = [(os.path.splitext(os.path.basename(path))[0], path)]
+    for fam, cfg_path in jobs:
+        banner('GPU check: {} on {} GPU(s){}, 12 steps of random tokens'.format(
+            cfg_path, gpus, ' + compile' if a.compile else ''))
+        rc = run(train_cmd(cfg_path, gpus,
                            extra + ['--out-dir', 'runs/gpucheck_{}'.format(fam)]), 'gpucheck_' + fam)
         if rc:
             print('\nGPU check FAILED for {} -- paste the output above.'.format(fam))
@@ -485,6 +492,7 @@ def main():
     p.add_argument('--run', action='append', required=True, help='e.g. raslila_150m (repeatable)')
     p = add('gpucheck', cmd_gpucheck, '2-minute check that multi-GPU (+ compile) training works')
     p.add_argument('--tier', default='125m', choices=TIERS)
+    p.add_argument('--variant', default=None, help='check this variant config instead, e.g. raslila_150m_mor')
     p.add_argument('--gpus', type=int, default=None)
     p.add_argument('--compile', action=argparse.BooleanOptionalAction, default=True,
                    help='torch.compile (default on: measured 2.5x faster; --no-compile to disable)')

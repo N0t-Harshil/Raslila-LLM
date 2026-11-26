@@ -1,0 +1,43 @@
+# Variant of raslila_150m: v5 LEARNED PER-TOKEN DEPTH (Mixture-of-Recursions,
+# expert choice). Adaptive-thinking measurement (2026-11-17): 98% of tokens
+# stopped at 3-4 loops, i.e. a uniformly-looped model thinks equally long about
+# easy and hard tokens. Here a router learns which tokens need more:
+#   loop 1, 2: every token | loop 3: the router's top 50% | loop 4: 25% | loop 5: 12.5%
+# Mean 2.875 loops per token in training; hard tokens get up to 5.
+# Training compute 1.755e9 FLOPs/token = raslila_150m_lean (1.74e9, 1.61x baseline):
+# SAME compute as lean, so this isolates "where the loops go".
+# Inference is causal: a token keeps looping while its own router score > 0.5.
+model:
+  family: raslila
+  arch: cortex
+  vocab_size: 32768
+  d_model: 1024
+  n_heads: 16
+  n_prelude: 2
+  n_core: 6
+  n_coda: 2
+  cube_shape: [8, 8, 16]
+  capacities: [1.0, 1.0, 0.5, 0.25, 0.125]
+  routed_free_loops: 1    # loop 1 without gradients (like lean's short backward)
+  router_aux_weight: 0.01
+  router_threshold: 0.5
+  test_loops: 5           # cap; tokens stop earlier on their own (log: "loops used per token")
+  eval_loops: [1, 2, 3, 4, 5, 8]
+  topo_weight: 0.0        # one variable at a time: compare with raslila_150m_lean
+  activation_checkpoint: false
+train:
+  tokens: 3.2e9
+  seq_len: 1024
+  batch_tokens: 524288
+  micro_batch: 16         # per GPU; lower it on OOM (accumulation keeps batch_tokens fixed)
+  lr: 5.0e-4
+  min_lr_frac: 0.1
+  weight_decay: 0.1
+  grad_clip: 1.0
+  eval_every: 250
+  eval_batches: 40
+  log_every: 10
+  save_every_minutes: 30
+  seed: 1234
+data: configs/data.yaml
+out_dir: runs/raslila_150m_mor
